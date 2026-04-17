@@ -2,7 +2,6 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "MAX30105.h"
-#include "heartRate.h"
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <SoftwareSerial.h>
@@ -14,7 +13,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 MAX30105 particleSensor;
 
-const byte RATE_SIZE = 2;
+#define RATE_SIZE 8
 byte rates[RATE_SIZE];
 byte rateSpot = 0;
 
@@ -26,7 +25,8 @@ int beatAvg = 0;
 uint8_t waveform[MAXWAVE];
 uint8_t waveIndex = 0;
 
-const long FINGER_THRESHOLD = 100000;
+const long FINGER_THRESHOLD = 20000;
+
 bool fingerPresent = false;
 unsigned long fingerPlacedAt = 0;
 
@@ -37,34 +37,26 @@ DallasTemperature sensors(&oneWire);
 
 SoftwareSerial gsm(4, 5);
 bool smsSent = false;
-unsigned long lastTempCheck = 0;
-const unsigned long TEMP_INTERVAL = 2000;
+
+float filteredIR = 0;
+long prevIR = 0;
+bool rising = false;
 
 void sendSMS() {
-  String phoneNumber = "+919346609675";
-  String msg = "Heart rate or Temp abnormal";
-
   gsm.println("AT");
   delay(500);
   gsm.println("AT+CMGF=1");
   delay(500);
-  gsm.print("AT+CMGS=\"");
-  gsm.print(phoneNumber);
-  gsm.println("\"");
+  gsm.print("AT+CMGS=\"+919346609675\"\r");
   delay(500);
-  gsm.print(msg);
+  gsm.print("Heart rate or Temp abnormal");
   gsm.write(26);
   delay(5000);
 }
 
 void drawWave() {
   for (int i = 0; i < MAXWAVE - 1; i++) {
-    display.drawLine( 
-      i,
-      waveform[i],
-      i + 1,
-      waveform[i + 1],
-      SSD1306_WHITE);
+    display.drawLine(i, waveform[i], i + 1, waveform[i + 1], SSD1306_WHITE);
   }
 }
 
@@ -73,6 +65,7 @@ void resetBPM() {
   beatsPerMinute = 0;
   lastBeat = millis();
   rateSpot = 0;
+
   for (byte i = 0; i < RATE_SIZE; i++) rates[i] = 0;
 }
 
@@ -81,95 +74,72 @@ void setup() {
   gsm.begin(9600);
   Wire.begin();
 
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C))
-    while (1)
-      ;
+  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
   display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
   display.setCursor(20, 12);
-  display.println("HEARTBEAT MONITOR");
+  display.println("HEART MONITOR");
   display.display();
   delay(1000);
 
-  if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
-    display.clearDisplay();
-    display.setCursor(0, 0);
-    display.println("Sensor FAIL");
-    display.display();
-    while (1)
-      ;
-  }
+  particleSensor.begin(Wire, I2C_SPEED_STANDARD);
+  particleSensor.setup(0x3F, 2, 2, 100, 411, 4096);
 
-  particleSensor.setup(
-    0x3F,  // LED brightness
-    4,     // Sample averaging
-    2,     // Red + IR
-    100,   // Sample rate
-    411,   // Pulse width
-    4096   // ADC range
-  );
-  particleSensor.setPulseAmplitudeIR(0x3F);
-  particleSensor.setPulseAmplitudeRed(0x1F);
-  particleSensor.setPulseAmplitudeGreen(0);
-
-  for (byte i = 0; i < RATE_SIZE; i++) rates[i] = 0;
+  particleSensor.setPulseAmplitudeIR(0x2F);
 
   sensors.begin();
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
 
-  Serial.println("Place finger on sensor");
+  pinMode(BUZZER_PIN, OUTPUT);
 }
 
 void loop() {
-  static float Temp = 0;
-
-  // if (millis() - lastTempCheck > TEMP_INTERVAL) {
   sensors.requestTemperatures();
-  Temp = sensors.getTempCByIndex(0);
-  lastTempCheck = millis();
+  float Temp = sensors.getTempCByIndex(0);
 
-  // }
+  long irRaw = particleSensor.getIR();
 
-  long irValue = particleSensor.getIR();
+  filteredIR = 0.85 * filteredIR + 0.15 * irRaw;
+  long irValue = (long)filteredIR;
+
+  // Serial.print("IR: ");
+  // Serial.println(irValue);
 
   if (irValue > FINGER_THRESHOLD) {
-    if (!fingerPresent) {
-      fingerPresent = true;
-      fingerPlacedAt = millis();
-      resetBPM();
-    }
-    if (millis() - fingerPlacedAt < 200) return;
-  } else {
-    fingerPresent = false;
-    display.clearDisplay();
-    display.setCursor(20, 12);
-    display.println("Place Finger");
-    display.display();
-    Serial.println("No finger");
-    return;
-  }
 
-  if (checkForBeat(irValue)) {
-    long now = millis();
-    long delta = now - lastBeat;
-    lastBeat = now;
+    if (irValue > prevIR) {
+      rising = true;
+    } else if (rising && irValue < prevIR) {
+      long now = millis();
+      long delta = now - lastBeat;
+      lastBeat = now;
 
-    if (delta > 300 && delta < 2000) {
-      beatsPerMinute = 60000.0 / delta;
-      if (beatsPerMinute > 40 && beatsPerMinute < 180) {
+      if (delta > 300 && delta < 1500) {
+        beatsPerMinute = 60000.0 / delta;
+
         rates[rateSpot++] = (byte)beatsPerMinute;
         rateSpot %= RATE_SIZE;
 
         int sum = 0;
         for (byte i = 0; i < RATE_SIZE; i++) sum += rates[i];
         beatAvg = sum / RATE_SIZE;
+
+        // Serial.print(" Beat! BPM: ");
+        // Serial.println(beatAvg);
       }
+
+      rising = false;
     }
+
+    prevIR = irValue;
+
+  } else {
+    display.clearDisplay();
+    display.setCursor(20, 12);
+    display.println("Place Finger");
+    display.display();
+    return;
   }
 
-  if (Temp > 36 || (beatAvg > 100)) {
+  if (Temp > 36 || beatAvg > 100) {
     if (!smsSent) sendSMS();
     digitalWrite(BUZZER_PIN, HIGH);
   } else {
@@ -186,9 +156,12 @@ void loop() {
   display.setCursor(0, 0);
   display.print("Temp: ");
   display.print(Temp);
+
   drawWave();
   display.display();
 
-  String str = "a" + String(Temp) + "b" + String(beatsPerMinute) + "c";
+  delay(20);
+  
+  String str = "a" + String(Temp) + "b" + String(beatAvg) + "c";
   Serial.println(str);
 }
