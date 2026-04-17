@@ -1,0 +1,114 @@
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+import serial
+import time
+import warnings
+import requests   # ✅ Added for ThingSpeak
+
+warnings.filterwarnings("ignore")
+
+# -------------------- SERIAL --------------------
+ser = serial.Serial('COM3', baudrate=9600)
+print("Serial connection opened successfully!")
+
+# -------------------- THINGSPEAK --------------------
+API_KEY = "IAXNWPUXQXOQE44H"   # 🔴 Replace with your API key
+URL = "https://api.thingspeak.com/update"
+
+def upload_to_thingspeak(temp, bpm):
+    payload = {
+        'api_key': API_KEY,
+        'field1': temp,
+        'field2': bpm
+    }
+    try:
+        response = requests.get(URL, params=payload)
+        print("ThingSpeak Response:", response.text)
+    except Exception as e:
+        print("Error uploading to ThingSpeak:", e)
+
+# -------------------- LOAD DATA --------------------
+data = pd.read_excel("Values.xlsx", engine="openpyxl")
+
+# Remove rows that contain NaN values
+data = data.dropna()
+
+# Convert labels to integers
+label_cols = ['Temp_Label', 'BPM_Label']
+for col in label_cols:
+    data[col] = data[col].astype(int)
+
+# Features
+feature_1 = data['Temp']
+feature_2 = data['BPM']
+
+# Labels
+label_1 = data['Temp_Label']
+label_2 = data['BPM_Label']
+
+# -------------------- TRAIN MODELS --------------------
+def train_model(X, y):
+    X_train, X_test, y_train, y_test = train_test_split(
+        X.values.reshape(-1,1), y, test_size=0.2, random_state=42
+    )
+    return RandomForestClassifier(random_state=42).fit(X_train, y_train)
+
+model_1 = train_model(feature_1, label_1)   # Temp model
+model_2 = train_model(feature_2, label_2)   # BPM model
+
+# -------------------- READ SERIAL DATA --------------------
+def readData():
+    serial_data = ser.readline().decode().strip()
+    print("Data:", serial_data, "\n")
+
+    while not serial_data.startswith('a'):
+        serial_data = ser.readline().decode().strip()
+
+    print("\n----------------------------")
+    print("     -= Data Received =- ")
+    print("----------------------------\n")
+    print("Data:", serial_data, "\n")
+
+    Temp_Val  = float(serial_data[serial_data.find("a")+1 : serial_data.find("b")])
+    BPM_Val   = float(serial_data[serial_data.find("b")+1 : serial_data.find("c")])
+
+    print("Temp_Val:", Temp_Val)
+    print("BPM_Val:", BPM_Val)
+
+    return Temp_Val, BPM_Val
+
+# -------------------- MAIN LOOP --------------------
+while True:
+    Temp_Val, BPM_Val = readData()
+
+    u_prediction = model_1.predict([[Temp_Val]])[0]
+    v_prediction = model_2.predict([[BPM_Val]])[0]
+
+    print("\nPredictions:")
+    print(f'U Prediction: {u_prediction}')
+    print(f'V Prediction: {v_prediction}')
+
+    if u_prediction == 0:
+        print("Temperature normal")
+    else:
+        print("Abnormal Temperature")
+
+    if v_prediction == 0:
+        print("Heart Rate normal")
+    else:
+        print("Abnormal Heart Rate")
+
+    # Send prediction to microcontroller
+    # values_string = f"t{u_prediction}u{v_prediction}v"
+    # ser.write(values_string.encode())
+    # print(values_string)
+
+    # ✅ Upload data to ThingSpeak
+    upload_to_thingspeak(Temp_Val, BPM_Val)
+
+    print("completed\n")
+
+    # ⚠️ ThingSpeak requires minimum 15 sec delay
+    time.sleep(15)
